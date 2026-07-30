@@ -1,11 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
+import gc
+import os
 import sys
 from copy import deepcopy
 
+import torch
+
 from fastvideo.fastvideo_args import FastVideoArgs, TrainingArgs
 from fastvideo.logger import init_logger
+from fastvideo.models.loader.component_loader import (
+    TextEncoderLoader,
+    TokenizerLoader,
+)
 from fastvideo.models.schedulers.scheduling_flow_match_euler_discrete import (FlowMatchEulerDiscreteScheduler)
+from fastvideo.pipelines import ForwardBatch
 from fastvideo.pipelines.basic.wan.wan_dmd_pipeline import WanDMDPipeline
+from fastvideo.pipelines.stages import TextEncodingStage
 from fastvideo.training.distillation_pipeline import DistillationPipeline
 from fastvideo.utils import is_vsa_available
 
@@ -27,6 +37,40 @@ class WanDistillationPipeline(DistillationPipeline):
     def initialize_pipeline(self, fastvideo_args: FastVideoArgs):
         """Initialize Wan-specific scheduler."""
         self.modules["scheduler"] = FlowMatchEulerDiscreteScheduler(shift=fastvideo_args.pipeline_config.flow_shift)
+
+    def initialize_training_pipeline(self, training_args: TrainingArgs) -> None:
+        super().initialize_training_pipeline(training_args)
+        if not training_args.log_validation:
+            self._initialize_negative_prompt_conditioning(training_args)
+
+    def _initialize_negative_prompt_conditioning(self, training_args: TrainingArgs) -> None:
+        """Encode teacher CFG conditioning without requiring validation."""
+        from fastvideo.api.sampling_param import SamplingParam
+
+        args_copy = deepcopy(training_args)
+        args_copy.inference_mode = True
+        args_copy.text_encoder_cpu_offload = True
+
+        model_path = str(training_args.model_path)
+        text_encoder = TextEncoderLoader().load(os.path.join(model_path, "text_encoder"), args_copy)
+        tokenizer = TokenizerLoader().load(os.path.join(model_path, "tokenizer"), args_copy)
+        text_stage = TextEncodingStage(text_encoders=[text_encoder], tokenizers=[tokenizer])
+
+        sampling_param = SamplingParam.from_pretrained(model_path)
+        batch = ForwardBatch(
+            data_type="video",
+            prompt=sampling_param.negative_prompt,
+            prompt_embeds=[],
+            prompt_attention_mask=[],
+        )
+        result = text_stage(batch, args_copy)
+        self.negative_prompt_embeds = result.prompt_embeds[0]
+        self.negative_prompt_attention_mask = result.prompt_attention_mask[0]
+
+        del text_stage, text_encoder, tokenizer
+        gc.collect()
+        torch.cuda.empty_cache()
+        logger.info("Initialized negative-prompt conditioning for teacher CFG")
 
     def create_training_stages(self, training_args: TrainingArgs):
         """
